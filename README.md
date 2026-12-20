@@ -4,6 +4,9 @@ Prompt **once**, then unlock and mount all encrypted volumes defined in a YAML
 manifest. Built for the *dockerbox* homeserver (topic 1 of `server-improve`),
 but usable anywhere.
 
+(The repository directory is `mount-decrypt` — the historical name; the
+package and CLI are `cryptopener`.)
+
 ## What it does
 
 - Reads a manifest (`config/mounts.yml`) describing entries (LUKS volumes, NFS
@@ -14,6 +17,8 @@ but usable anywhere.
 - `-e <name>`: process a single entry (its `depends-on` entries are pulled in).
 - `--unmount [NAME|all]`: reverse operation (umount + close LUKS containers).
 - `--dry-run`, `--validate`, `--list` helpers.
+- On failure or interruption mid-plan it stops and reports what was and was
+  not done (no rollback; already-mounted volumes stay mounted).
 
 ## Quick start (dev / uv)
 
@@ -55,9 +60,9 @@ Notes:
 - **detect-secrets**: `.secrets.baseline` is committed; regenerate it with
   `just secret-scan-baseline` after intentional changes. `just secret-scan`
   fails on any new secret. `detect-secrets-hook` only checks explicit file
-  names (the justfile builds the list with `find`); once the project is a
+  names (the justfile builds the list with `find`); since the project is a
   git repo, plain `uv run detect-secrets scan` enumerates tracked files
-  automatically and the baseline doubles as a pre-commit hook.
+  automatically too, and the baseline doubles as a pre-commit hook.
 
 ## Testing
 
@@ -70,9 +75,12 @@ just coverage    # term-missing report, threshold 95%
 ```
 
 Every external effect is faked: `system.run` / `have` / `findmnt` /
-`is_mounted` are monkeypatched, `Path.exists` is controlled per test, and
-password prompts are replaced — so the suite never mounts anything, never
-calls sudo/cryptsetup, and runs safely anywhere (CI, containers, laptops).
+`is_mounted` / `exists` are monkeypatched and password prompts are replaced
+— so the suite never mounts anything, never calls sudo/cryptsetup, and runs
+safely anywhere (CI, containers, laptops). `tests/test_integration.py`
+complements this with *real* calls (`system.run`, `findmnt`, `install`, and
+a full gocryptfs mount/unmount roundtrip) that skip themselves when the
+platform or tools are missing.
 Tests may carry unused fixture parameters and signature-mimicking lambdas;
 `ARG001`/`ARG005` are ignored for `tests/*` in the ruff config.
 
@@ -96,7 +104,8 @@ Config resolution: `--config` → `$CRIPTOPENER_CONFIG` → `./mounts.yml` → `
 
 ## Manifest format
 
-See `config/schema.json` (JSON Schema 2020-12) for the authoritative schema;
+The parser in `src/cryptopener/config.py` is the single source of truth for
+the manifest format; `cryptopener --validate` checks a file against it.
 `mounts.yml` is an example for dockerbox. Key concepts:
 
 - **`auth-methods`**: named secrets. `type` is one of
@@ -126,6 +135,10 @@ how "one password for all drives" is expressed in the manifest.
 - Privileged operations use `sudo` (one `sudo -v` up front); gocryptfs runs as
   the invoking user with `-allow_other` (requires `user_allow_other` in
   `/etc/fuse.conf`).
+- gocryptfs verification does not race the daemon: a non-zero exit fails fast
+  with gocryptfs's own error message (verified empirically: rc=12, "Password
+  incorrect."), and a successful start polls `findmnt` for up to 3 s before
+  declaring failure.
 
 ## Relation to the old scripts
 
@@ -138,4 +151,7 @@ it to `/mnt/diskstation` + `/srv/media` is a follow-up.
 ## Roadmap
 
 - [x] Quality gate: ruff + ty + bandit + pip-audit + detect-secrets via uv + just (`just check`).
-- [ ] Raise test coverage beyond config/secrets — `operations`, `system`, `cli` are untested (`just coverage` shows the gaps).
+- [x] Full test coverage: `operations`, `system` and `cli` are covered (100%), plus real-OS integration smoke tests.
+- [x] `git init` + `.secrets.baseline`.
+- [ ] Lazy `sudo -v`: only prompt when a privileged operation actually runs.
+- [ ] Pre-commit hook (`detect-secrets-hook`) now that the project is versioned.

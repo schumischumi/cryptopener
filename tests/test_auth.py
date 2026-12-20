@@ -3,18 +3,20 @@
 import pytest
 
 from cryptopener.auth import acquire_methods
-from cryptopener.config import AuthMethod, Entry, Manifest
+from cryptopener.config import AuthMethod, LuksEntry, Manifest
 from cryptopener.secrets import SecretError, SecretStore
 
 
 def _manifest(method: AuthMethod) -> Manifest:
-    entry = Entry(
+    entry = LuksEntry(
         name="a",
         type="luks",
         mount_point="/mnt/a",
         device="/dev/x",
         mapper="x",
+        fstype=None,
         auth="m",
+        depends_on=(),
     )
     return Manifest(version=1, auth_methods={"m": method}, entries={"a": entry})
 

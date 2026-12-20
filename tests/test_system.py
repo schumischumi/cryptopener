@@ -61,3 +61,12 @@ def test_findmnt_unknown_mountpoint():
 
 def test_findmnt_mounted_root():
     assert findmnt("FSTYPE", "/")  # / is always a mountpoint
+
+
+def test_exists_and_is_file(tmp_path):
+    target = tmp_path / "f"
+    target.write_text("x")
+    assert system.exists(str(target))
+    assert system.is_file(str(target))
+    assert not system.exists(str(tmp_path / "ghost"))
+    assert not system.is_file(str(tmp_path))

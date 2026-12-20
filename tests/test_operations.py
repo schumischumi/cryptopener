@@ -1,8 +1,9 @@
 """Tests for mount/unmount operations.
 
 Every external effect is faked: no real cryptsetup/mount/findmnt calls, no
-real filesystem changes outside ``tmp_path``. ``Path.exists`` is controlled
-via the fixture so device/mapper presence is deterministic.
+real filesystem changes outside ``tmp_path``. ``system.exists`` is controlled
+via the fixture so device/mapper presence is deterministic; no stdlib methods
+are patched.
 """
 
 import os
@@ -11,8 +12,8 @@ from pathlib import Path
 
 import pytest
 
-from cryptopener import system
-from cryptopener.config import Entry
+from cryptopener import operations, system
+from cryptopener.config import GocryptfsEntry, LuksEntry, NfsEntry
 from cryptopener.operations import OperationError, mount_entry, unmount_entry
 from cryptopener.secrets import SecretStore
 
@@ -26,8 +27,10 @@ def env(monkeypatch):
         "fstypes": {},  # mountpoint -> fstype (findmnt FSTYPE)
         "sources": {},  # mountpoint -> source (findmnt SOURCE)
         "have": {"cryptsetup", "gocryptfs", "fusermount3"},
-        "exists": set(),  # paths where Path.exists() is True
-        "gocryptfs_fails": False,
+        "exists": set(),  # paths where system.exists() is True
+        "gocryptfs_fails": False,  # gocryptfs exits non-zero (wrong password)
+        "gocryptfs_no_mount": False,  # gocryptfs starts (rc=0) but never mounts
+        "findmnt_lag": 0,  # number of FSTYPE lookups to report "not mounted"
     }
 
     def fake_run(args, *, input=None, sudo=False, check=True):
@@ -45,9 +48,12 @@ def env(monkeypatch):
             state["mounted"].discard(target)
             state["fstypes"].pop(target, None)
             state["sources"].pop(target, None)
-        elif args[0] == "gocryptfs" and not state["gocryptfs_fails"]:
-            state["mounted"].add(args[-1])
-            state["fstypes"][args[-1]] = "fuse.gocryptfs"
+        elif args[0] == "gocryptfs":
+            if state["gocryptfs_fails"]:
+                return subprocess.CompletedProcess(args, 12, b"", b"Password incorrect.")
+            if not state["gocryptfs_no_mount"]:
+                state["mounted"].add(args[-1])
+                state["fstypes"][args[-1]] = "fuse.gocryptfs"
         elif args[0] in ("fusermount3", "fusermount"):
             state["mounted"].discard(args[-1])
             state["fstypes"].pop(args[-1], None)
@@ -55,6 +61,9 @@ def env(monkeypatch):
 
     def fake_findmnt(field, mountpoint):
         if field == "FSTYPE":
+            if state["findmnt_lag"] > 0:
+                state["findmnt_lag"] -= 1  # simulate a mount that appears late
+                return None
             return state["fstypes"].get(mountpoint)
         if field == "SOURCE":
             return state["sources"].get(mountpoint)
@@ -64,19 +73,19 @@ def env(monkeypatch):
     monkeypatch.setattr(system, "have", lambda cmd: cmd in state["have"])
     monkeypatch.setattr(system, "is_mounted", lambda mp: mp in state["mounted"])
     monkeypatch.setattr(system, "findmnt", fake_findmnt)
-    monkeypatch.setattr(Path, "exists", lambda self: str(self) in state["exists"])
+    monkeypatch.setattr(system, "exists", lambda p: str(p) in state["exists"])
     return state
 
 
 def luks_entry(
     mp: str,
     *,
-    device: str | None = "/dev/sdx",
-    mapper: str | None = "volx",
+    device: str = "/dev/sdx",
+    mapper: str = "volx",
     fstype: str | None = "ext4",
     auth: str | None = "pw",
-) -> Entry:
-    return Entry(
+) -> LuksEntry:
+    return LuksEntry(
         name="vol",
         type="luks",
         mount_point=mp,
@@ -84,31 +93,36 @@ def luks_entry(
         mapper=mapper,
         fstype=fstype,
         auth=auth,
+        depends_on=(),
     )
 
 
 def nfs_entry(
     mp: str,
     *,
-    source: str | None = "host:/export",
+    source: str = "host:/export",
     nfs_options: str | None = "ro,hard",
-) -> Entry:
-    return Entry(
+) -> NfsEntry:
+    return NfsEntry(
         name="share",
         type="nfs",
         mount_point=mp,
         source=source,
         nfs_options=nfs_options,
+        auth=None,
+        depends_on=(),
     )
 
 
-def goc_entry(mp: str, cipher_dir: str | None, *, auth: str | None = "pw") -> Entry:
-    return Entry(
+def goc_entry(mp: str, cipher_dir: str, *, auth: str | None = "pw") -> GocryptfsEntry:
+    return GocryptfsEntry(
         name="media",
         type="gocryptfs",
         mount_point=mp,
         cipher_dir=cipher_dir,
+        gocryptfs_options=(),
         auth=auth,
+        depends_on=(),
     )
 
 
@@ -215,16 +229,6 @@ def test_unmount_luks_nothing_to_do(env, tmp_path):
     assert env["calls"] == []
 
 
-def test_luks_missing_device_field_raises(env, tmp_path):
-    with pytest.raises(OperationError, match="requires"):
-        mount_entry(luks_entry(str(tmp_path / "mnt"), device=None), SecretStore(), lambda m: None)
-
-
-def test_unmount_luks_missing_mapper_raises(env, tmp_path):
-    with pytest.raises(OperationError, match="requires 'mapper'"):
-        unmount_entry(luks_entry(str(tmp_path / "mnt"), mapper=None), SecretStore(), lambda m: None)
-
-
 # -------------------------------------------------------------------- nfs --
 
 
@@ -282,11 +286,6 @@ def test_unmount_nfs_not_mounted(env, tmp_path):
     unmount_entry(nfs_entry(str(tmp_path / "mnt")), SecretStore(), messages.append)
     assert any("nothing to do" in m for m in messages)
     assert env["calls"] == []
-
-
-def test_nfs_missing_source_field_raises(env, tmp_path):
-    with pytest.raises(OperationError, match="requires"):
-        mount_entry(nfs_entry(str(tmp_path / "mnt"), source=None), SecretStore(), lambda m: None)
 
 
 # -------------------------------------------------------------- gocryptfs --
@@ -370,15 +369,29 @@ def test_mount_gocryptfs_already_unlocked(env, tmp_path):
 
 
 def test_mount_gocryptfs_failure_raises(env, tmp_path):
+    # Non-zero exit (e.g. wrong password) fails fast with gocryptfs's message.
     mp = str(tmp_path / "mnt")
     env["gocryptfs_fails"] = True
-    with pytest.raises(OperationError, match="failed to mount"):
+    with pytest.raises(OperationError, match=r"failed to mount.*Password incorrect"):
         mount_entry(goc_entry(mp, _cipher_dir(tmp_path)), _store(), lambda m: None)
 
 
-def test_mount_gocryptfs_missing_cipher_dir_raises(env, tmp_path):
-    with pytest.raises(OperationError, match="requires"):
-        mount_entry(goc_entry(str(tmp_path / "mnt"), None), SecretStore(), lambda m: None)
+def test_mount_gocryptfs_waits_for_late_mount(env, tmp_path, monkeypatch):
+    # Daemon started (rc=0) but the mount appears only after a couple of polls.
+    mp = str(tmp_path / "mnt")
+    env["findmnt_lag"] = 2
+    monkeypatch.setattr(operations, "GOCRYPTFS_POLL_INTERVAL", 0.0)
+    mount_entry(goc_entry(mp, _cipher_dir(tmp_path)), _store(), lambda m: None)
+    assert mp in env["mounted"]
+
+
+def test_mount_gocryptfs_timeout_raises(env, tmp_path, monkeypatch):
+    # Daemon started (rc=0) but nothing ever appears — the poll must give up.
+    mp = str(tmp_path / "mnt")
+    env["gocryptfs_no_mount"] = True
+    monkeypatch.setattr(operations, "GOCRYPTFS_MOUNT_TIMEOUT", 0.0)
+    with pytest.raises(OperationError, match="failed to mount"):
+        mount_entry(goc_entry(mp, _cipher_dir(tmp_path)), _store(), lambda m: None)
 
 
 def test_unmount_gocryptfs(env, tmp_path):

@@ -6,7 +6,8 @@ Design goals ("as secure as possible" within pure Python):
   memory for the runtime of the program.
 * They are never written to disk, never passed via command lines (subprocess
   stdin pipes only) and never logged.
-* Secret bytearrays are zeroed when replaced or when the program exits.
+* Secret bytearrays are zeroed when replaced or when the program exits
+  (copies handed out by ``SecretStore.get`` are the caller's responsibility).
 * Core dumps are disabled so secret memory cannot end up in a core file.
 
 Note: CPython cannot guarantee zeroing of every intermediate ``str`` object
@@ -36,8 +37,12 @@ class SecretStore:
         return name in self._secrets
 
     def get(self, name: str) -> bytearray:
-        """Return the stored secret. Callers must not mutate it."""
-        return self._secrets[name]
+        """Return a copy of the stored secret.
+
+        Copying keeps callers from corrupting the store by mutating it; note
+        that ``wipe()`` therefore does not reach copies already handed out.
+        """
+        return bytearray(self._secrets[name])
 
     def set(self, name: str, value: bytearray) -> None:
         old = self._secrets.get(name)
@@ -80,17 +85,36 @@ def prompt_password(label: str, description: str | None = None) -> bytearray:
     return value
 
 
+_KEYFILE_CHUNK = 4096
+
+
 def read_keyfile(path: str) -> bytearray:
-    """Read the first line of a key file as the secret (no trailing newline)."""
+    """Read the first line of a key file as the secret (no trailing newline).
+
+    The file is read in chunks into a ``bytearray`` so the bulk of it can be
+    zeroed afterwards; only transient chunk-sized ``bytes`` objects remain
+    (CPython cannot zero those deterministically — see module docstring).
+    Reading stops at the first newline, so the rest of the file is never read.
+    """
     try:
         with Path(path).open("rb") as fh:
-            data = fh.read()
+            buf = bytearray()
+            while True:
+                chunk = fh.read(_KEYFILE_CHUNK)
+                if not chunk:
+                    break
+                newline = chunk.find(b"\n")
+                if newline != -1:
+                    buf += chunk[:newline]
+                    break
+                buf += chunk
     except OSError as exc:
         raise SecretError(f"cannot read key file {path!r}: {exc}") from exc
-    line = data.split(b"\n", 1)[0]
+    line = bytearray(buf)
+    _zero(buf)
     if not line:
         raise SecretError(f"key file {path!r} is empty")
-    return bytearray(line)
+    return line
 
 
 def run_extpass(command: str) -> bytearray:

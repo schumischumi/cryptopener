@@ -77,6 +77,14 @@ def test_wipe_idempotent():
     store.wipe()
 
 
+def test_store_get_returns_copy():
+    store = SecretStore()
+    store.set("a", bytearray(b"secret"))
+    got = store.get("a")
+    got[:] = b"mangled"
+    assert bytes(store.get("a")) == b"secret"
+
+
 def test_read_keyfile_first_line(tmp_path):
     path = tmp_path / "key"
     path.write_bytes(b"hunter2\ntrailing\n")
@@ -99,6 +107,14 @@ def test_read_keyfile_empty(tmp_path):
 def test_read_keyfile_missing(tmp_path):
     with pytest.raises(SecretError):
         read_keyfile(str(tmp_path / "ghost"))
+
+
+def test_read_keyfile_first_line_spans_chunks(tmp_path):
+    path = tmp_path / "key"
+    path.write_bytes(b"k" * 5000 + b"\nsecond line\n")
+    line = read_keyfile(str(path))
+    assert len(line) == 5000
+    assert line[:3] == b"kkk"
 
 
 def test_methods_for_unique_in_order(tmp_path):

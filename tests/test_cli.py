@@ -1,6 +1,5 @@
 """Tests for the command line interface."""
 
-import json
 import os
 import runpy
 import subprocess
@@ -111,27 +110,9 @@ def test_missing_config_exits_2(capsys):
 # --------------------------------------------------------------- validate --
 
 
-def test_validate_without_schema_notes(tmp_path, manifest_path, capsys):
+def test_validate_ok(manifest_path, capsys):
     assert main(["--validate", "--config", str(manifest_path)]) == 0
     assert "manifest OK" in capsys.readouterr().out
-
-
-def test_validate_without_jsonschema(tmp_path, manifest_path, monkeypatch, capsys):
-    (tmp_path / "schema.json").write_text(json.dumps({"type": "object"}))
-    monkeypatch.setitem(sys.modules, "jsonschema", None)
-    assert main(["--validate", "--config", str(manifest_path)]) == 0
-    assert "not installed" in capsys.readouterr().out
-
-
-def test_validate_with_permissive_schema(tmp_path, manifest_path):
-    (tmp_path / "schema.json").write_text(json.dumps({"type": "object"}))
-    assert main(["--validate", "--config", str(manifest_path)]) == 0
-
-
-def test_validate_schema_failure_exits_2(tmp_path, manifest_path, capsys):
-    (tmp_path / "schema.json").write_text(json.dumps({"type": "array"}))
-    assert main(["--validate", "--config", str(manifest_path)]) == 2
-    assert "schema validation failed" in capsys.readouterr().err
 
 
 # ------------------------------------------------------------------- list --
@@ -266,6 +247,62 @@ def test_secret_error_exits_1(monkeypatch, manifest_path, capsys):
     monkeypatch.setattr("cryptopener.cli.acquire_methods", boom)
     assert main(["--config", str(manifest_path)]) == 1
     assert "error: no password" in capsys.readouterr().err
+
+
+def test_mount_partial_failure_reports(monkeypatch, manifest_path, capsys):
+    monkeypatch.setattr(system, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, b"", b""))
+    monkeypatch.setattr("cryptopener.cli.acquire_methods", lambda *a: None)
+
+    def flaky(entry, store, log, *, dry_run=False):
+        if entry.name == "vol1":
+            raise OperationError("boom")
+
+    monkeypatch.setattr("cryptopener.cli.mount_entry", flaky)
+    assert main(["--config", str(manifest_path)]) == 1
+    captured = capsys.readouterr()
+    assert "error: boom" in captured.err
+    assert "done: nothing" in captured.out
+    assert "not done: vol1, share" in captured.out
+
+
+def test_mount_failure_keeps_progress_report(monkeypatch, manifest_path, capsys):
+    monkeypatch.setattr(system, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, b"", b""))
+    monkeypatch.setattr("cryptopener.cli.acquire_methods", lambda *a: None)
+
+    def flaky(entry, store, log, *, dry_run=False):
+        if entry.name == "share":
+            raise OperationError("boom")
+
+    monkeypatch.setattr("cryptopener.cli.mount_entry", flaky)
+    assert main(["--config", str(manifest_path)]) == 1
+    captured = capsys.readouterr()
+    assert "done: vol1" in captured.out
+    assert "not done: share" in captured.out
+
+
+def test_mount_interrupted_reports(monkeypatch, manifest_path, capsys):
+    monkeypatch.setattr(system, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, b"", b""))
+    monkeypatch.setattr("cryptopener.cli.acquire_methods", lambda *a: None)
+
+    def interrupt(entry, store, log, *, dry_run=False):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("cryptopener.cli.mount_entry", interrupt)
+    assert main(["--config", str(manifest_path)]) == 130
+    captured = capsys.readouterr()
+    assert "interrupted" in captured.err
+    assert "not done: vol1, share" in captured.out
+
+
+def test_password_prompt_interrupted(monkeypatch, manifest_path, capsys):
+    monkeypatch.setattr(system, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, b"", b""))
+
+    def interrupt(*a):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("cryptopener.cli.acquire_methods", interrupt)
+    assert main(["--config", str(manifest_path)]) == 130
+    assert "interrupted" in capsys.readouterr().err
 
 
 def test_command_error_exits_1(monkeypatch, manifest_path, capsys):

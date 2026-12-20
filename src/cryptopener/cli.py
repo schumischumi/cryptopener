@@ -3,16 +3,16 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import signal
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 from . import __version__, system
 from .auth import acquire_methods, methods_for
-from .config import ConfigError, Manifest, load_manifest, resolve_plan
-from .operations import OperationError, mount_entry, unmount_entry
+from .config import ConfigError, Entry, Manifest, load_manifest, resolve_plan
+from .operations import Log, OperationError, mount_entry, unmount_entry
 from .secrets import SecretError, SecretStore, disable_core_dumps
 
 DEFAULT_CONFIG_CANDIDATES = ("mounts.yml", "config/mounts.yml")
@@ -59,7 +59,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--validate",
         action="store_true",
-        help="validate the manifest against its JSON schema and exit",
+        help="validate the manifest and exit",
     )
     parser.add_argument(
         "--list",
@@ -99,6 +99,9 @@ def main(argv: list[str] | None = None) -> int:
     except (OperationError, SecretError, system.CommandError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        return 130
     finally:
         store.wipe()
 
@@ -108,7 +111,8 @@ def _run(args: argparse.Namespace, store: SecretStore) -> int:
     manifest = load_manifest(path)
 
     if args.validate:
-        _validate_schema(path)
+        # load_manifest() above already validated everything; the parser in
+        # config.py is the single source of truth for the manifest format.
         _log(
             f"manifest OK: {len(manifest.entries)} entries, "
             f"{len(manifest.auth_methods)} auth methods ({path})"
@@ -146,6 +150,8 @@ def _run(args: argparse.Namespace, store: SecretStore) -> int:
             "(usual setup runs it as a normal user)"
         )
 
+    # TODO: make lazy — only prompt when a privileged operation actually runs
+    # (re-running on an already-mounted plan should not need sudo).
     system.run(["sudo", "-v"], check=False)  # cache sudo credentials once
 
     methods = methods_for(plan, manifest)
@@ -153,35 +159,41 @@ def _run(args: argparse.Namespace, store: SecretStore) -> int:
         acquire_methods(store, manifest, plan, _log)
 
     if args.unmount is not None:
-        for entry in reversed(plan):
-            unmount_entry(entry, store, _log)
-            _log(f"[{entry.name}] unmounted")
-    else:
-        for entry in plan:
-            mount_entry(entry, store, _log)
-            _log(f"[{entry.name}] mounted")
+        return _process_entries(list(reversed(plan)), store, unmount_entry, "unmounted")
+    return _process_entries(plan, store, mount_entry, "mounted")
+
+
+def _process_entries(
+    entries: list[Entry],
+    store: SecretStore,
+    handler: Callable[[Entry, SecretStore, Log], None],
+    label: str,
+) -> int:
+    """Apply ``handler`` to each entry in order, stopping at the first failure.
+
+    Entries already processed are left as they are (no rollback); a report of
+    what was and was not done makes the half-finished state obvious.
+    """
+    done: list[str] = []
+    try:
+        for entry in entries:
+            handler(entry, store, _log)
+            _log(f"[{entry.name}] {label}")
+            done.append(entry.name)
+    except OperationError as exc:
+        _report_partial(entries, done, f"error: {exc}")
+        return 1
+    except KeyboardInterrupt:
+        _report_partial(entries, done, "interrupted")
+        return 130
     return 0
 
 
-def _validate_schema(path: Path) -> None:
-    """Validate the raw YAML against schema.json (if available)."""
-    schema_path = path.parent / "schema.json"
-    if not schema_path.is_file():
-        _log(f"note: no schema.json next to {path} — internal validation only")
-        return
-    try:
-        import jsonschema
-    except ImportError:
-        _log("note: package 'jsonschema' not installed — internal validation only")
-        return
-    import yaml
-
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    schema = json.loads(schema_path.read_text(encoding="utf-8"))
-    try:
-        jsonschema.validate(instance=data, schema=schema)
-    except jsonschema.ValidationError as exc:
-        raise ConfigError(f"{path}: schema validation failed: {exc.message}") from exc
+def _report_partial(entries: list[Entry], done: list[str], prefix: str) -> None:
+    pending = [entry.name for entry in entries[len(done) :]]
+    print(prefix, file=sys.stderr)
+    _log(f"done: {', '.join(done) or 'nothing'}")
+    _log(f"not done: {', '.join(pending) or 'nothing'}")
 
 
 def _print_inventory(manifest: Manifest) -> None:

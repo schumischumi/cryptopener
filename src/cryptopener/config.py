@@ -30,18 +30,37 @@ class AuthMethod:
 
 @dataclass(frozen=True)
 class Entry:
+    """Fields every manifest entry shares.
+
+    Type-specific fields live on the subclasses below. ``_parse_entry`` only
+    constructs the subclass matching ``type``, so a parsed entry never carries
+    fields belonging to another entry type.
+    """
+
     name: str
     type: str  # luks | nfs | gocryptfs
     mount_point: str
-    device: str | None = None
-    mapper: str | None = None
-    source: str | None = None
-    cipher_dir: str | None = None
-    fstype: str | None = None
-    nfs_options: str | None = None
-    gocryptfs_options: tuple[str, ...] = ()
-    auth: str | None = None
-    depends_on: tuple[str, ...] = ()
+    auth: str | None
+    depends_on: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class LuksEntry(Entry):
+    device: str
+    mapper: str
+    fstype: str | None
+
+
+@dataclass(frozen=True)
+class NfsEntry(Entry):
+    source: str
+    nfs_options: str | None
+
+
+@dataclass(frozen=True)
+class GocryptfsEntry(Entry):
+    cipher_dir: str
+    gocryptfs_options: tuple[str, ...]
 
 
 @dataclass
@@ -97,6 +116,16 @@ def _parse(data: Any, path: Path) -> Manifest:
         for dep in entry.depends_on:
             if dep not in entries:
                 raise ConfigError(f"{path}: entry {entry.name!r} depends on unknown entry {dep!r}")
+
+    # Two entries sharing a mount point would collide at runtime.
+    first_by_mount: dict[str, str] = {}
+    for entry in entries.values():
+        if entry.mount_point in first_by_mount:
+            raise ConfigError(
+                f"{path}: entries {first_by_mount[entry.mount_point]!r} and {entry.name!r} "
+                f"share mount point {entry.mount_point!r}"
+            )
+        first_by_mount[entry.mount_point] = entry.name
 
     # Entries that need a password must reference a password-providing method.
     for entry in entries.values():
@@ -178,26 +207,25 @@ def _parse_entry(item: Any, path: Path) -> Entry:
     if not isinstance(depends_on, list) or not all(isinstance(d, str) for d in depends_on):
         raise ConfigError(f"{path}: entry {name!r}: 'depends-on' must be a list of strings")
 
-    if etype == "luks" and (not device or not mapper):
-        raise ConfigError(f"{path}: entry {name!r} (luks) requires 'device' and 'mapper'")
-    if etype == "nfs" and not source:
-        raise ConfigError(f"{path}: entry {name!r} (nfs) requires 'source'")
-    if etype == "gocryptfs" and not cipher_dir:
+    common = {
+        "name": name,
+        "type": etype,
+        "mount_point": mount_point,
+        "auth": auth,
+        "depends_on": tuple(depends_on),
+    }
+    if etype == "luks":
+        if not device or not mapper:
+            raise ConfigError(f"{path}: entry {name!r} (luks) requires 'device' and 'mapper'")
+        return LuksEntry(**common, device=device, mapper=mapper, fstype=fstype)
+    if etype == "nfs":
+        if not source:
+            raise ConfigError(f"{path}: entry {name!r} (nfs) requires 'source'")
+        return NfsEntry(**common, source=source, nfs_options=nfs_options)
+    if not cipher_dir:
         raise ConfigError(f"{path}: entry {name!r} (gocryptfs) requires 'cipher-dir'")
-
-    return Entry(
-        name=name,
-        type=etype,
-        mount_point=mount_point,
-        device=device,
-        mapper=mapper,
-        source=source,
-        cipher_dir=cipher_dir,
-        fstype=fstype,
-        nfs_options=nfs_options,
-        gocryptfs_options=tuple(gocryptfs_options),
-        auth=auth,
-        depends_on=tuple(depends_on),
+    return GocryptfsEntry(
+        **common, cipher_dir=cipher_dir, gocryptfs_options=tuple(gocryptfs_options)
     )
 
 

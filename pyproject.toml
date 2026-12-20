@@ -15,7 +15,6 @@ cryptopener = "cryptopener.cli:main"
 [dependency-groups]
 dev = [
     "pytest>=8.0",
-    "jsonschema>=4.21",
     "ruff>=0.17.8",
     "ty>=1.5.0",
     "bandit>=1.9.4",

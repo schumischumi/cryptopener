@@ -1,9 +1,14 @@
-"""Thin wrappers around external commands (no shell, no secrets in argv)."""
+"""Thin wrappers around external commands and filesystem probes.
+
+No shell, no secrets in argv. Filesystem checks live here too so callers
+(and tests) have a single place to redirect "what the OS says".
+"""
 
 from __future__ import annotations
 
 import os
 import subprocess
+from pathlib import Path
 from shutil import which
 
 
@@ -44,6 +49,16 @@ def have(command: str) -> bool:
 
 def is_mounted(mountpoint: str) -> bool:
     return os.path.ismount(mountpoint)
+
+
+def exists(path: str) -> bool:
+    """True if ``path`` exists (symlinks followed)."""
+    return Path(path).exists()
+
+
+def is_file(path: str) -> bool:
+    """True if ``path`` is an existing file (symlinks followed)."""
+    return Path(path).is_file()
 
 
 def findmnt(field: str, mountpoint: str) -> str | None:

@@ -3,8 +3,7 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
 # Files scanned for secrets. detect-secrets-hook only accepts explicit file
-# names (directories are silently ignored), and without a git repo
-# `detect-secrets scan` cannot enumerate files — so build the list with find.
+# names (directories are silently ignored), so build the list with find.
 SCAN_FILES := `(find src tests config -type f -not -path '*/__pycache__/*'; echo pyproject.toml README.md justfile) | tr '\n' ' '`
 
 default:
@@ -76,7 +75,7 @@ coverage:
 # Full quality + security gate (what CI should run)
 check: lint format-check type security audit secret-scan coverage
 
-# Validate the manifest (JSON schema + internal rules)
+# Validate the manifest (config.py parser rules — the single source of truth)
 validate CONFIG="config/mounts.yml":
     uv run cryptopener --validate --config {{ CONFIG }}
 

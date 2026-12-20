@@ -4,7 +4,7 @@ import textwrap
 
 import pytest
 
-from cryptopener.config import ConfigError, load_manifest, resolve_plan
+from cryptopener.config import ConfigError, NfsEntry, load_manifest, resolve_plan
 
 GOOD = textwrap.dedent(
     """
@@ -101,6 +101,12 @@ def test_missing_required_field(tmp_path):
 def test_duplicate_entry_name(tmp_path):
     text = GOOD.replace("  - name: nfs", "  - name: vol1")
     with pytest.raises(ConfigError):
+        load_manifest(write(tmp_path, text))
+
+
+def test_duplicate_mount_point(tmp_path):
+    text = GOOD.replace("mount-point: /mnt/nfs", "mount-point: /mnt/volume01")
+    with pytest.raises(ConfigError, match="share mount point"):
         load_manifest(write(tmp_path, text))
 
 
@@ -272,7 +278,9 @@ def test_nfs_options_preserved(tmp_path):
         "source: 10.0.0.1:/export", "source: 10.0.0.1:/export\n    nfs-options: ro,hard"
     )
     manifest = load_manifest(write(tmp_path, text))
-    assert manifest.entries["nfs"].nfs_options == "ro,hard"
+    nfs = manifest.entries["nfs"]
+    assert isinstance(nfs, NfsEntry)
+    assert nfs.nfs_options == "ro,hard"
 
 
 def test_broken_yaml(tmp_path):

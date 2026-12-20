@@ -9,17 +9,23 @@ via stdin pipes only — never via command lines.
 from __future__ import annotations
 
 import os
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 from . import system
-from .config import Entry
+from .config import Entry, GocryptfsEntry, LuksEntry, NfsEntry
 from .secrets import SecretStore
 
 Log = Callable[[str], None]
 
 DEFAULT_GOCRYPTFS_OPTIONS = ("-allow_other",)
+
+# gocryptfs daemonizes: rc==0 means it started, but the mount itself is
+# established asynchronously by the child. Poll briefly instead of racing it.
+GOCRYPTFS_MOUNT_TIMEOUT = 3.0
+GOCRYPTFS_POLL_INTERVAL = 0.2
 
 
 class OperationError(RuntimeError):
@@ -81,26 +87,24 @@ def _ensure_dir(mount_point: str, *, as_user: bool = False) -> None:
 
 def _mount_luks(op: _Operation) -> None:
     entry = op.entry
-    device = entry.device
-    mapper = entry.mapper
-    if device is None or mapper is None:
-        raise OperationError(f"entry {entry.name!r} (luks) requires 'device' and 'mapper'")
-
-    mapper_path = Path(f"/dev/mapper/{mapper}")
+    if not isinstance(entry, LuksEntry):  # pragma: no cover — guaranteed by config parsing
+        raise OperationError(f"entry {entry.name!r} is not a valid 'luks' entry")
+    device, mapper = entry.device, entry.mapper
+    mapper_path = f"/dev/mapper/{mapper}"
     if not system.have("cryptsetup"):
         if op.dry_run:
             op.log(f"[{entry.name}] WARNING: cryptsetup not installed")
         else:
             raise OperationError("cryptsetup is not installed")
 
-    if mapper_path.exists():
+    if system.exists(mapper_path):
         op.log(f"[{entry.name}] LUKS container '{mapper}' already open")
     elif op.dry_run:
-        if not Path(device).exists():
+        if not system.exists(device):
             op.log(f"[{entry.name}] WARNING: device {device} does not exist")
         op.log(f"[{entry.name}] WOULD open LUKS {device} -> {mapper} (auth '{entry.auth}')")
     else:
-        if not Path(device).exists():
+        if not system.exists(device):
             raise OperationError(f"device {device} does not exist")
         secret = _password(op)
         op.log(f"[{entry.name}] opening LUKS {device} -> {mapper}")
@@ -121,28 +125,28 @@ def _mount_luks(op: _Operation) -> None:
     args = ["mount"]
     if entry.fstype:
         args += ["-t", entry.fstype]
-    args += [str(mapper_path), entry.mount_point]
+    args += [mapper_path, entry.mount_point]
     op.log(f"[{entry.name}] mounting {entry.mount_point}")
     system.run(args, sudo=True)
 
 
 def _unmount_luks(op: _Operation) -> None:
     entry = op.entry
+    if not isinstance(entry, LuksEntry):  # pragma: no cover — guaranteed by config parsing
+        raise OperationError(f"entry {entry.name!r} is not a valid 'luks' entry")
     mapper = entry.mapper
-    if mapper is None:
-        raise OperationError(f"entry {entry.name!r} (luks) requires 'mapper'")
-    mapper_path = Path(f"/dev/mapper/{mapper}")
+    mapper_path = f"/dev/mapper/{mapper}"
     if system.is_mounted(entry.mount_point):
         if op.dry_run:
             op.log(f"[{entry.name}] WOULD unmount {entry.mount_point}")
         else:
             system.run(["umount", entry.mount_point], sudo=True)
-    if mapper_path.exists():
+    if system.exists(mapper_path):
         if op.dry_run:
             op.log(f"[{entry.name}] WOULD close LUKS container '{mapper}'")
         else:
             system.run(["cryptsetup", "close", mapper], sudo=True)
-    if not system.is_mounted(entry.mount_point) and not mapper_path.exists():
+    if not system.is_mounted(entry.mount_point) and not system.exists(mapper_path):
         op.log(f"[{entry.name}] nothing to unmount")
 
 
@@ -151,9 +155,9 @@ def _unmount_luks(op: _Operation) -> None:
 
 def _mount_nfs(op: _Operation) -> None:
     entry = op.entry
+    if not isinstance(entry, NfsEntry):  # pragma: no cover — guaranteed by config parsing
+        raise OperationError(f"entry {entry.name!r} is not a valid 'nfs' entry")
     source = entry.source
-    if source is None:
-        raise OperationError(f"entry {entry.name!r} (nfs) requires 'source'")
     if system.is_mounted(entry.mount_point):
         mounted = system.findmnt("SOURCE", entry.mount_point)
         if mounted != source:
@@ -190,9 +194,9 @@ def _unmount_nfs(op: _Operation) -> None:
 
 def _mount_gocryptfs(op: _Operation) -> None:
     entry = op.entry
+    if not isinstance(entry, GocryptfsEntry):  # pragma: no cover — guaranteed by config parsing
+        raise OperationError(f"entry {entry.name!r} is not a valid 'gocryptfs' entry")
     cipher_dir = entry.cipher_dir
-    if cipher_dir is None:
-        raise OperationError(f"entry {entry.name!r} (gocryptfs) requires 'cipher-dir'")
     if not system.have("gocryptfs"):
         if op.dry_run:
             op.log(f"[{entry.name}] WARNING: gocryptfs not installed")
@@ -200,7 +204,7 @@ def _mount_gocryptfs(op: _Operation) -> None:
             raise OperationError("gocryptfs is not installed")
 
     conf = Path(cipher_dir) / "gocryptfs.conf"
-    if not conf.is_file():
+    if not system.is_file(str(conf)):
         if op.dry_run:
             op.log(f"[{entry.name}] WARNING: {conf} not found (is the underlying share mounted?)")
         else:
@@ -231,12 +235,20 @@ def _mount_gocryptfs(op: _Operation) -> None:
         input=bytes(secret) + b"\n",
         check=False,
     )
-    if system.findmnt("FSTYPE", entry.mount_point) != "fuse.gocryptfs":
+    if proc.returncode != 0:
+        # Fast failure: gocryptfs exits non-zero on e.g. a wrong password and
+        # puts the reason on stderr (verified empirically: rc=12, "Password incorrect.").
         detail = proc.stderr.decode(errors="replace").strip()
         raise OperationError(
-            f"gocryptfs failed to mount at {entry.mount_point}"
-            + (f": {detail}" if detail else " (wrong password?)")
+            f"gocryptfs failed to mount at {entry.mount_point}" + (f": {detail}" if detail else "")
         )
+    # The daemon started (rc==0) but the mount is established asynchronously;
+    # poll briefly instead of racing it.
+    deadline = time.monotonic() + GOCRYPTFS_MOUNT_TIMEOUT
+    while system.findmnt("FSTYPE", entry.mount_point) != "fuse.gocryptfs":
+        if time.monotonic() >= deadline:
+            raise OperationError(f"gocryptfs failed to mount at {entry.mount_point}")
+        time.sleep(GOCRYPTFS_POLL_INTERVAL)
 
 
 def _unmount_gocryptfs(op: _Operation) -> None:
