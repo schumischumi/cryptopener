@@ -1,0 +1,276 @@
+"""Tests for the command line interface."""
+
+import json
+import os
+import runpy
+import subprocess
+import sys
+import textwrap
+
+import pytest
+
+from cryptopener import system
+from cryptopener.cli import build_parser, main
+from cryptopener.operations import OperationError
+from cryptopener.secrets import SecretError
+
+GOOD = textwrap.dedent(
+    """
+    version: 1
+    auth-methods:
+      main:
+        type: interactive-password
+    entries:
+      - name: vol1
+        type: luks
+        device: /dev/sda3
+        mapper: volume01
+        mount-point: /mnt/volume01
+        fstype: ext4
+        auth: main
+      - name: share
+        type: nfs
+        source: host:/export
+        mount-point: /mnt/share
+    """
+)
+
+
+@pytest.fixture
+def manifest_path(tmp_path):
+    path = tmp_path / "mounts.yml"
+    path.write_text(GOOD)
+    return path
+
+
+# ------------------------------------------------------------------ parser --
+
+
+def test_parser_defaults():
+    args = build_parser().parse_args([])
+    assert args.config is None
+    assert args.entry is None
+    assert args.unmount is None
+    assert args.dry_run is False
+
+
+def test_parser_entry_repeatable():
+    args = build_parser().parse_args(["-e", "a", "-e", "b"])
+    assert args.entry == ["a", "b"]
+
+
+def test_parser_unmount_defaults_to_all():
+    assert build_parser().parse_args(["--unmount"]).unmount == "all"
+
+
+def test_version_exits_zero(capsys):
+    with pytest.raises(SystemExit) as excinfo:
+        main(["--version"])
+    assert excinfo.value.code == 0
+    assert "cryptopener" in capsys.readouterr().out
+
+
+def test_python_m_entrypoint(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["cryptopener", "--version"])
+    with pytest.raises(SystemExit) as excinfo:
+        runpy.run_module("cryptopener", run_name="__main__")
+    assert excinfo.value.code == 0
+    assert "cryptopener" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------- config lookup --
+
+
+def test_config_from_env(monkeypatch, tmp_path):
+    path = tmp_path / "mounts.yml"
+    path.write_text(GOOD)
+    monkeypatch.setenv("CRIPTOPENER_CONFIG", str(path))
+    monkeypatch.chdir(tmp_path)
+    assert main(["--validate"]) == 0
+
+
+def test_config_candidate_in_cwd(monkeypatch, tmp_path):
+    (tmp_path / "mounts.yml").write_text(GOOD)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CRIPTOPENER_CONFIG", raising=False)
+    assert main(["--validate"]) == 0
+
+
+def test_no_config_found(monkeypatch, tmp_path, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CRIPTOPENER_CONFIG", raising=False)
+    assert main(["--validate"]) == 2
+    assert "no config file found" in capsys.readouterr().err
+
+
+def test_missing_config_exits_2(capsys):
+    assert main(["--config", "/definitely/not/here.yml"]) == 2
+    assert "config error" in capsys.readouterr().err
+
+
+# --------------------------------------------------------------- validate --
+
+
+def test_validate_without_schema_notes(tmp_path, manifest_path, capsys):
+    assert main(["--validate", "--config", str(manifest_path)]) == 0
+    assert "manifest OK" in capsys.readouterr().out
+
+
+def test_validate_without_jsonschema(tmp_path, manifest_path, monkeypatch, capsys):
+    (tmp_path / "schema.json").write_text(json.dumps({"type": "object"}))
+    monkeypatch.setitem(sys.modules, "jsonschema", None)
+    assert main(["--validate", "--config", str(manifest_path)]) == 0
+    assert "not installed" in capsys.readouterr().out
+
+
+def test_validate_with_permissive_schema(tmp_path, manifest_path):
+    (tmp_path / "schema.json").write_text(json.dumps({"type": "object"}))
+    assert main(["--validate", "--config", str(manifest_path)]) == 0
+
+
+def test_validate_schema_failure_exits_2(tmp_path, manifest_path, capsys):
+    (tmp_path / "schema.json").write_text(json.dumps({"type": "array"}))
+    assert main(["--validate", "--config", str(manifest_path)]) == 2
+    assert "schema validation failed" in capsys.readouterr().err
+
+
+# ------------------------------------------------------------------- list --
+
+
+def test_list_prints_inventory(manifest_path, capsys):
+    assert main(["--list", "--config", str(manifest_path)]) == 0
+    out = capsys.readouterr().out
+    assert "vol1" in out and "share" in out and "main" in out
+
+
+def test_list_shows_keyfile_and_extpass_details(tmp_path, capsys):
+    text = textwrap.dedent(
+        """
+        version: 1
+        auth-methods:
+          kf:
+            type: keyfile
+            key-file: /tmp/k
+          ex:
+            type: extpass
+            extpass: "pass show x"
+          ip:
+            type: interactive-password
+        entries:
+          - name: a
+            type: luks
+            device: /dev/x
+            mapper: x
+            mount-point: /mnt/x
+            auth: ip
+        """
+    )
+    path = tmp_path / "m.yml"
+    path.write_text(text)
+    assert main(["--list", "--config", str(path)]) == 0
+    out = capsys.readouterr().out
+    assert "file=/tmp/k" in out and "cmd=" in out
+
+
+# --------------------------------------------------------------- dry-run --
+
+
+def test_dry_run(monkeypatch, manifest_path, capsys):
+    monkeypatch.setattr(system, "findmnt", lambda field, mp: None)
+    monkeypatch.setattr(system, "is_mounted", lambda mp: False)
+    assert main(["--dry-run", "--config", str(manifest_path)]) == 0
+    assert "WOULD" in capsys.readouterr().out
+
+
+def test_unmount_entry_conflict(manifest_path, capsys):
+    assert main(["--unmount", "--entry", "vol1", "--config", str(manifest_path)]) == 2
+    assert "cannot be combined" in capsys.readouterr().err
+
+
+def test_dry_run_unmount(monkeypatch, manifest_path, capsys):
+    monkeypatch.setattr(system, "findmnt", lambda field, mp: None)
+    monkeypatch.setattr(system, "is_mounted", lambda mp: True)
+    assert main(["--unmount", "--dry-run", "--config", str(manifest_path)]) == 0
+    assert "WOULD unmount" in capsys.readouterr().out
+
+
+def test_unmount_all_flow(monkeypatch, manifest_path, capsys):
+    monkeypatch.setattr(system, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, b"", b""))
+    monkeypatch.setattr("cryptopener.cli.acquire_methods", lambda *a: None)
+    unmounted: list[str] = []
+    monkeypatch.setattr(
+        "cryptopener.cli.unmount_entry",
+        lambda entry, store, log, *, dry_run=False: unmounted.append(entry.name),
+    )
+    assert main(["--unmount", "--config", str(manifest_path)]) == 0
+    assert unmounted == ["share", "vol1"]  # reverse of mount order
+    assert "[share] unmounted" in capsys.readouterr().out
+
+
+def test_unmount_single_entry(monkeypatch, manifest_path):
+    monkeypatch.setattr(system, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, b"", b""))
+    monkeypatch.setattr("cryptopener.cli.acquire_methods", lambda *a: None)
+    unmounted: list[str] = []
+    monkeypatch.setattr(
+        "cryptopener.cli.unmount_entry",
+        lambda entry, store, log, *, dry_run=False: unmounted.append(entry.name),
+    )
+    assert main(["--unmount", "vol1", "--config", str(manifest_path)]) == 0
+    assert unmounted == ["vol1"]
+
+
+def test_mount_flow_logs_mounted(monkeypatch, manifest_path, capsys):
+    monkeypatch.setattr(system, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, b"", b""))
+    monkeypatch.setattr("cryptopener.cli.acquire_methods", lambda *a: None)
+    mounted: list[str] = []
+    monkeypatch.setattr(
+        "cryptopener.cli.mount_entry",
+        lambda entry, store, log, *, dry_run=False: mounted.append(entry.name),
+    )
+    assert main(["--config", str(manifest_path)]) == 0
+    assert mounted == ["vol1", "share"]
+    out = capsys.readouterr().out
+    assert "[vol1] mounted" in out and "[share] mounted" in out
+
+
+def test_root_warning(monkeypatch, manifest_path, capsys):
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(system, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, b"", b""))
+    monkeypatch.setattr("cryptopener.cli.acquire_methods", lambda *a: None)
+    monkeypatch.setattr("cryptopener.cli.mount_entry", lambda *a, **k: None)
+    assert main(["--config", str(manifest_path)]) == 0
+    assert "running as root" in capsys.readouterr().out
+
+
+# ------------------------------------------------------------ error paths --
+
+
+def test_operation_error_exits_1(monkeypatch, manifest_path, capsys):
+    monkeypatch.setattr(system, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, b"", b""))
+    monkeypatch.setattr("cryptopener.cli.acquire_methods", lambda *a: None)
+
+    def boom(entry, store, log, *, dry_run=False):
+        raise OperationError("boom")
+
+    monkeypatch.setattr("cryptopener.cli.mount_entry", boom)
+    assert main(["--config", str(manifest_path)]) == 1
+    assert "error: boom" in capsys.readouterr().err
+
+
+def test_secret_error_exits_1(monkeypatch, manifest_path, capsys):
+    monkeypatch.setattr(system, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, b"", b""))
+
+    def boom(*a):
+        raise SecretError("no password")
+
+    monkeypatch.setattr("cryptopener.cli.acquire_methods", boom)
+    assert main(["--config", str(manifest_path)]) == 1
+    assert "error: no password" in capsys.readouterr().err
+
+
+def test_command_error_exits_1(monkeypatch, manifest_path, capsys):
+    def boom(*a, **k):
+        raise system.CommandError(["sudo"], 1, b"denied")
+
+    monkeypatch.setattr(system, "run", boom)
+    assert main(["--config", str(manifest_path)]) == 1

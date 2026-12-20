@@ -1,0 +1,61 @@
+# cryptopener manifest — dockerbox
+#
+# Run `cryptopener` without arguments to mount everything below
+# (prompting once per interactive auth method). Use `-e <name>` for a
+# single entry (dependencies are pulled in automatically).
+
+version: 1
+
+# Auth methods: entries reference these by name. Entries that reference the
+# same method share the same password/secret — this is what makes "one
+# password for all drives" explicit in the manifest.
+auth-methods:
+  disk-password:
+    type: interactive-password
+    description: "shared password for both LUKS volumes and the gocryptfs media share"
+
+  # Examples for later (uncomment and adapt as needed):
+  # nas-keyfile:
+  #   type: keyfile
+  #   key-file: /etc/luks-keys/nas.key
+  # vault-tool:
+  #   type: extpass
+  #   extpass: "pass show homematic/vault"
+
+entries:
+  # 1.7 TiB LUKS disk -> /mnt/volume01 (docker data lives here)
+  - name: volume01
+    type: luks
+    device: /dev/sda3
+    mapper: volume01
+    mount-point: /mnt/volume01
+    fstype: ext4
+    auth: disk-password
+
+  # 931 GiB NVMe LUKS -> /mnt/volume02
+  - name: volume02
+    type: luks
+    device: /dev/nvme0n1p1
+    mapper: volume02
+    mount-point: /mnt/volume02
+    fstype: ext4
+    auth: disk-password
+
+  # Synology NFS share (no password)
+  - name: diskstation
+    type: nfs
+    source: 192.168.1.162:/volume1/nfs
+    mount-point: /mnt/diskstation
+    nfs-options: "vers=3,proto=tcp,sec=sys,hard,retry=0"
+
+  # gocryptfs over the NFS share -> /srv/media
+  # (cipher dir corrected vs. old mount-diskstation.sh, which used
+  # "media-encrypted"; the real directory on the NAS is "encrypted")
+  - name: media
+    type: gocryptfs
+    cipher-dir: /mnt/diskstation/encrypted
+    mount-point: /srv/media
+    depends-on: [diskstation]
+    auth: disk-password
+    # -allow_other is the default; listed explicitly for docker access:
+    gocryptfs-options: ["-allow_other"]

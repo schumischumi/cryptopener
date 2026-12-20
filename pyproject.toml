@@ -1,0 +1,76 @@
+[project]
+name = "cryptopener"
+version = "0.1.0"
+description = "Prompt once, then unlock and mount all encrypted volumes from a YAML manifest"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+dependencies = [
+    "PyYAML>=6.0.1",
+]
+
+[project.scripts]
+cryptopener = "cryptopener.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "jsonschema>=4.21",
+    "ruff>=0.17.8",
+    "ty>=1.5.0",
+    "bandit>=1.9.4",
+    "pip-audit>=2.10.1",
+    "detect-secrets>=1.5.0",
+    "pytest-cov>=7.1.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/cryptopener"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+# ---------------------------------------------------------------- tooling --
+# All tools run via uv:  uv sync && uv run <tool>  (or: make check)
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E", "W",   # pycodestyle
+    "F",        # pyflakes
+    "I",        # isort
+    "UP",       # pyupgrade
+    "B",        # flake8-bugbear
+    "SIM",      # flake8-simplify
+    "C4",       # flake8-comprehensions
+    "RET",      # flake8-return
+    "PTH",      # flake8-use-pathlib
+    "ARG",      # flake8-unused-arguments
+    "RUF",      # ruff-specific rules
+]
+
+# Tests intentionally carry unused fixture parameters and signature-mimicking
+# lambdas (monkeypatched call sites); unused arguments are fine in test code.
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["ARG001", "ARG005"]
+
+[tool.ty.src]
+include = ["src", "tests"]
+exclude = [".venv"]
+
+# bandit: this project *intentionally* runs external commands without a shell
+# (argv lists only, no shell=True anywhere; every call goes through system.run).
+# B404 (import subprocess) and B603 (subprocess without shell=True) are the
+# design, not a defect. Tests use plain asserts (pytest idiom) and are not
+# production code, so they are excluded from the scan.
+[tool.bandit]
+exclude_dirs = ["tests", ".venv", ".pytest_cache"]
+skips = ["B404", "B603"]

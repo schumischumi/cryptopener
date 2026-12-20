@@ -1,0 +1,133 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/local/cryptopener/config/schema.json",
+  "title": "cryptopener manifest",
+  "description": "Schema for mounts.yml. Cross-references (entry -> auth method name, depends-on -> entry name) are validated by the application itself.",
+  "type": "object",
+  "required": ["version", "entries"],
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "const": 1,
+      "description": "Manifest format version."
+    },
+    "auth-methods": {
+      "type": "object",
+      "description": "Named auth methods. Entries reference these by key; entries sharing a key share the same secret.",
+      "additionalProperties": { "$ref": "#/$defs/authMethod" }
+    },
+    "entries": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Mount entries, processed in dependency order.",
+      "items": { "$ref": "#/$defs/entry" }
+    }
+  },
+  "$defs": {
+    "authMethod": {
+      "type": "object",
+      "required": ["type"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "enum": ["interactive-password", "keyfile", "extpass", "none"],
+          "description": "interactive-password: prompt once via hidden input. keyfile: read first line of a file. extpass: run a program, use first stdout line. none: no secret."
+        },
+        "key-file": {
+          "type": "string",
+          "description": "Path to the key file (type=keyfile)."
+        },
+        "extpass": {
+          "type": "string",
+          "description": "Command whose first stdout line is the password (type=extpass)."
+        },
+        "description": {
+          "type": "string",
+          "description": "Human-readable hint shown when prompting."
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "type": { "const": "keyfile" } }, "required": ["type"] },
+          "then": { "required": ["key-file"] }
+        },
+        {
+          "if": { "properties": { "type": { "const": "extpass" } }, "required": ["type"] },
+          "then": { "required": ["extpass"] }
+        }
+      ]
+    },
+    "entry": {
+      "type": "object",
+      "required": ["name", "type", "mount-point"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+          "description": "Unique entry name; used with -e/--entry."
+        },
+        "type": {
+          "enum": ["luks", "nfs", "gocryptfs"],
+          "description": "luks: open a LUKS device and mount it. nfs: mount an NFS export. gocryptfs: unlock a gocryptfs cipher directory via FUSE."
+        },
+        "device": {
+          "type": "string",
+          "description": "Block device (type=luks), e.g. /dev/sda3."
+        },
+        "mapper": {
+          "type": "string",
+          "description": "DM/mapper name (type=luks), e.g. volume01 -> /dev/mapper/volume01."
+        },
+        "source": {
+          "type": "string",
+          "description": "NFS export (type=nfs), e.g. 192.168.1.162:/volume1/nfs."
+        },
+        "cipher-dir": {
+          "type": "string",
+          "description": "Directory containing gocryptfs.conf (type=gocryptfs)."
+        },
+        "mount-point": {
+          "type": "string",
+          "description": "Target mount point."
+        },
+        "fstype": {
+          "type": "string",
+          "description": "Filesystem type for mount -t (type=luks), e.g. ext4."
+        },
+        "nfs-options": {
+          "type": "string",
+          "description": "Options string for mount -o (type=nfs)."
+        },
+        "gocryptfs-options": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Extra gocryptfs CLI flags (type=gocryptfs). Default: ['-allow_other']."
+        },
+        "auth": {
+          "type": "string",
+          "description": "Name of the auth method used for this entry (required for luks and gocryptfs)."
+        },
+        "depends-on": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Entry names that must be mounted first."
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "type": { "const": "luks" } }, "required": ["type"] },
+          "then": { "required": ["device", "mapper"] }
+        },
+        {
+          "if": { "properties": { "type": { "const": "nfs" } }, "required": ["type"] },
+          "then": { "required": ["source"] }
+        },
+        {
+          "if": { "properties": { "type": { "const": "gocryptfs" } }, "required": ["type"] },
+          "then": { "required": ["cipher-dir"] }
+        }
+      ]
+    }
+  }
+}
