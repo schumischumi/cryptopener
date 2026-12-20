@@ -328,12 +328,11 @@ def test_fully_satisfied_plan_needs_no_sudo(monkeypatch, manifest_path):
     monkeypatch.setattr(system, "run", fake_run)
     monkeypatch.setattr(system, "have", lambda cmd: True)
     monkeypatch.setattr(system, "is_mounted", lambda mp: mp in mounted)
-    monkeypatch.setattr(system, "exists", lambda p: str(p) == "/dev/mapper/volume01")
+    monkeypatch.setattr(system, "exists", lambda p: p == "/dev/mapper/volume01")
     monkeypatch.setattr(
         system, "findmnt", lambda field, mp: sources.get(mp) if field == "SOURCE" else None
     )
     monkeypatch.setattr("cryptopener.cli.acquire_methods", lambda *a: None)
 
     assert main(["--config", str(manifest_path)]) == 0
-    assert [c for c in calls if c[1]] == []  # zero sudo invocations
-    assert calls == []  # in fact nothing privileged ran
+    assert calls == []  # nothing ran at all — no sudo, no privileged calls

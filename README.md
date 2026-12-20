@@ -20,6 +20,31 @@ package and CLI are `cryptopener`.)
 - On failure or interruption mid-plan it stops and reports what was and was
   not done (no rollback; already-mounted volumes stay mounted).
 
+## Install via uv (from the git repo)
+
+No manual clone needed — `uv tool install` fetches the repository itself, builds
+an isolated environment, and puts `cryptopener` on your `PATH`:
+
+```bash
+uv tool install git+https://github.com/schumischumi/cryptopener.git
+```
+
+If uv reports the tool bin directory is not on your `PATH`, run
+`uv tool update-shell` once (or restart your shell).
+
+- Pin a revision by appending `@branch`, `@tag`, or `@commit` to the URL
+  (e.g. `...cryptopener.git@main`); uv resolves and caches the checkout.
+- Update: `uv tool upgrade cryptopener` · Remove: `uv tool uninstall cryptopener`
+- One-off run without a permanent install:
+  `uvx --from git+https://github.com/schumischumi/cryptopener.git cryptopener --version`
+
+System prerequisites: Python ≥ 3.10 (uv can fetch one automatically), plus
+`cryptsetup`, `gocryptfs`, `findmnt` (util-linux) and `sudo` — e.g. on
+Debian/Ubuntu: `sudo apt install cryptsetup gocryptfs util-linux`.
+
+Then point it at your manifest, e.g.
+`cryptopener --validate --config /path/to/mounts.yml`.
+
 ## Quick start (dev / uv)
 
 ```bash
@@ -132,9 +157,9 @@ how "one password for all drives" is expressed in the manifest.
   a core file.
 - Pure-Python caveat: intermediate `str` objects (e.g. from `getpass`) cannot
   be deterministically zeroed in CPython; we drop references immediately.
-- Privileged operations use `sudo`; the password is prompted lazily on the first
-  privileged call and then cached by sudo, so re-running an already-mounted plan
-  needs no sudo at all. gocryptfs runs as the invoking user with `-allow_other`
+- Privileged operations use `sudo`; its password is prompted lazily on the first
+  privileged call and cached thereafter, so re-running an already-mounted plan
+  needs no sudo. gocryptfs runs as the invoking user with `-allow_other`
   (requires `user_allow_other` in `/etc/fuse.conf`).
 - gocryptfs verification does not race the daemon: a non-zero exit fails fast
   with gocryptfs's own error message (verified empirically: rc=12, "Password
