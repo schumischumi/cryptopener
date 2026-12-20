@@ -150,9 +150,8 @@ def _run(args: argparse.Namespace, store: SecretStore) -> int:
             "(usual setup runs it as a normal user)"
         )
 
-    # TODO: make lazy — only prompt when a privileged operation actually runs
-    # (re-running on an already-mounted plan should not need sudo).
-    system.run(["sudo", "-v"], check=False)  # cache sudo credentials once
+    # No upfront `sudo -v`: sudo prompts lazily on the first privileged call and
+    # caches the credential, so re-running an already-mounted plan needs no sudo.
 
     methods = methods_for(plan, manifest)
     if methods:

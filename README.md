@@ -132,9 +132,10 @@ how "one password for all drives" is expressed in the manifest.
   a core file.
 - Pure-Python caveat: intermediate `str` objects (e.g. from `getpass`) cannot
   be deterministically zeroed in CPython; we drop references immediately.
-- Privileged operations use `sudo` (one `sudo -v` up front); gocryptfs runs as
-  the invoking user with `-allow_other` (requires `user_allow_other` in
-  `/etc/fuse.conf`).
+- Privileged operations use `sudo`; the password is prompted lazily on the first
+  privileged call and then cached by sudo, so re-running an already-mounted plan
+  needs no sudo at all. gocryptfs runs as the invoking user with `-allow_other`
+  (requires `user_allow_other` in `/etc/fuse.conf`).
 - gocryptfs verification does not race the daemon: a non-zero exit fails fast
   with gocryptfs's own error message (verified empirically: rc=12, "Password
   incorrect."), and a successful start polls `findmnt` for up to 3 s before
@@ -153,5 +154,9 @@ it to `/mnt/diskstation` + `/srv/media` is a follow-up.
 - [x] Quality gate: ruff + ty + bandit + pip-audit + detect-secrets via uv + just (`just check`).
 - [x] Full test coverage: `operations`, `system` and `cli` are covered (100%), plus real-OS integration smoke tests.
 - [x] `git init` + `.secrets.baseline`.
-- [ ] Lazy `sudo -v`: only prompt when a privileged operation actually runs.
+- [x] Lazy sudo: no upfront `sudo -v` — prompted only when a privileged operation actually runs.
 - [ ] Pre-commit hook (`detect-secrets-hook`) now that the project is versioned.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

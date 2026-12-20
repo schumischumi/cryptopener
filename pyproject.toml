@@ -5,6 +5,7 @@ description = "Prompt once, then unlock and mount all encrypted volumes from a Y
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
+license-files = ["LICENSE"]
 dependencies = [
     "PyYAML>=6.0.1",
 ]

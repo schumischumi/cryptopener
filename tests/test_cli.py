@@ -305,9 +305,35 @@ def test_password_prompt_interrupted(monkeypatch, manifest_path, capsys):
     assert "interrupted" in capsys.readouterr().err
 
 
-def test_command_error_exits_1(monkeypatch, manifest_path, capsys):
+def test_command_error_exits_1(monkeypatch, manifest_path):
     def boom(*a, **k):
         raise system.CommandError(["sudo"], 1, b"denied")
 
-    monkeypatch.setattr(system, "run", boom)
+    monkeypatch.setattr("cryptopener.cli.acquire_methods", lambda *a: None)
+    monkeypatch.setattr("cryptopener.cli.mount_entry", boom)
     assert main(["--config", str(manifest_path)]) == 1
+
+
+def test_fully_satisfied_plan_needs_no_sudo(monkeypatch, manifest_path):
+    """Re-running an already-mounted plan must not invoke sudo at all."""
+    calls: list[tuple[list[str], bool]] = []
+
+    def fake_run(args, *, input=None, sudo=False, check=True):
+        calls.append((list(args), sudo))
+        return subprocess.CompletedProcess(args, 0, b"", b"")
+
+    mounted = {"/mnt/volume01", "/mnt/share"}
+    sources = {"/mnt/share": "host:/export"}
+
+    monkeypatch.setattr(system, "run", fake_run)
+    monkeypatch.setattr(system, "have", lambda cmd: True)
+    monkeypatch.setattr(system, "is_mounted", lambda mp: mp in mounted)
+    monkeypatch.setattr(system, "exists", lambda p: str(p) == "/dev/mapper/volume01")
+    monkeypatch.setattr(
+        system, "findmnt", lambda field, mp: sources.get(mp) if field == "SOURCE" else None
+    )
+    monkeypatch.setattr("cryptopener.cli.acquire_methods", lambda *a: None)
+
+    assert main(["--config", str(manifest_path)]) == 0
+    assert [c for c in calls if c[1]] == []  # zero sudo invocations
+    assert calls == []  # in fact nothing privileged ran
